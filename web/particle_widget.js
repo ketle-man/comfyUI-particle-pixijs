@@ -38,6 +38,23 @@ app.registerExtension({
     const PIXI = await loadPixiJS();
     await loadPixiFilters();
 
+    // 「Run時に自動キャプチャ」機能: ComfyUI標準の app.queuePrompt を一度だけラップし、
+    // キュー投入の直前に全 ParticleRenderer ノードの自動キャプチャ処理を実行する。
+    // beforeRegisterNodeDef はこのノードタイプにつき1回しか呼ばれないため多重ラップの心配はない。
+    if (!app.__particleRendererQueueWrapped) {
+      app.__particleRendererQueueWrapped = true;
+      const origQueuePrompt = app.queuePrompt.bind(app);
+      app.queuePrompt = async function (...args) {
+        const particleNodes = (app.graph?._nodes ?? []).filter(
+          n => n.type === "ParticleRenderer" && typeof n._particleAutoCaptureBeforeRun === "function"
+        );
+        for (const pn of particleNodes) {
+          await pn._particleAutoCaptureBeforeRun();
+        }
+        return origQueuePrompt(...args);
+      };
+    }
+
     const onNodeCreated = nodeType.prototype.onNodeCreated;
 
     nodeType.prototype.onNodeCreated = function () {
@@ -227,6 +244,15 @@ app.registerExtension({
         node.properties.filterOnBg = filterOnBg;
       }
 
+      // ---- image入力が外部接続されている時、ComfyUI標準の「Run」実行前に現在のフレームを
+      //      自動キャプチャするか（ON時はJS側で明示的にCaptureボタンを押す必要がなくなる） ----
+      let autoCaptureOnRun = node.properties?.autoCaptureOnRun ?? true;
+
+      function saveAutoCaptureOnRun() {
+        node.properties = node.properties || {};
+        node.properties.autoCaptureOnRun = autoCaptureOnRun;
+      }
+
       // ---- フィルター適用の ON/OFF（OFF で選択中フィルターを一時無効化） ----
       let filterEnabled = node.properties?.filterEnabled ?? true;
 
@@ -311,20 +337,32 @@ app.registerExtension({
         const type = node.widgets?.find(w => w.name === "particle_type")?.value ?? "smoke";
         // "none" タイプ、または「BG+フィルタ」が ON のときに背景画像を読み込む
         if (type !== "none" && !filterOnBg) return;
-        // image 入力が接続されていない場合はスプライトを読み込まない
+        // image 入力が接続されていれば最優先。未接続時のみノードにドロップした画像を使う
         const imageInput = node.inputs?.find(inp => inp.name === "image");
-        if (!imageInput?.link) return;
-        const nodeId = node.widgets?.find(w => w.name === "node_id")?.value ?? "particle_0";
-        let data;
-        try {
-          const res = await fetch(`/particle/input/${nodeId}`);
-          data = await res.json();
-        } catch (_) { return; }
-        if (token !== _bgLoadToken) return; // より新しいロードが始まっていたら破棄
-        if (!data.image) return;
+        const hasImageLink = imageInput?.link != null;
+        const dropped = node.properties?.droppedImage;
+        if (!hasImageLink && !dropped) return;
+
+        let imageUrl;
+        if (hasImageLink) {
+          const nodeId = node.widgets?.find(w => w.name === "node_id")?.value ?? "particle_0";
+          let data;
+          try {
+            const res = await fetch(`/particle/input/${nodeId}`);
+            data = await res.json();
+          } catch (_) { return; }
+          if (token !== _bgLoadToken) return; // より新しいロードが始まっていたら破棄
+          if (!data.image) return;
+          imageUrl = data.image;
+        } else {
+          const params = new URLSearchParams({
+            filename: dropped.filename, type: "input", subfolder: dropped.subfolder ?? "",
+          });
+          imageUrl = `/view?${params.toString()}`;
+        }
         if (!filterWrapper) return;
         let tex;
-        try { tex = await PIXI.Texture.fromURL(data.image); } catch(_) { return; }
+        try { tex = await PIXI.Texture.fromURL(imageUrl); } catch(_) { return; }
         if (token !== _bgLoadToken) return; // テクスチャロード中に上書きされた場合
         if (!filterWrapper) return;
         bgSprite = new PIXI.Sprite(tex);
@@ -335,6 +373,142 @@ app.registerExtension({
         bgSprite.position.set(currentW / 2, currentH / 2);
         filterWrapper.addChildAt(bgSprite, 0); // filterWrapper の最背面（scene の後ろ）
       }
+
+      // ================================================================
+      // ノードへの画像ドロップ（image 入力が外部接続されていない場合のみ受け付ける）
+      // ================================================================
+      function hasExternalImageLink() {
+        return node.inputs?.find(inp => inp.name === "image")?.link != null;
+      }
+
+      // ComfyUI 標準のアップロードAPIを使い、input フォルダへ保存する
+      // （ワークフローJSONにはファイル名だけを保存するため node.properties は軽量なまま）
+      async function uploadDroppedImage(file) {
+        const formData = new FormData();
+        formData.append("image", file);
+        const resp = await fetch("/upload/image", { method: "POST", body: formData });
+        if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
+        const data = await resp.json();
+        return { filename: data.name, subfolder: data.subfolder ?? "" };
+      }
+
+      async function registerDroppedImage(info) {
+        const nodeId = node.widgets?.find(w => w.name === "node_id")?.value ?? "particle_0";
+        await fetch("/particle/drop_image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id: nodeId, filename: info?.filename ?? null, subfolder: info?.subfolder ?? "" }),
+        });
+      }
+
+      async function handleDroppedFile(file) {
+        if (hasExternalImageLink() || !file?.type?.startsWith("image/")) return;
+        try {
+          const info = await uploadDroppedImage(file);
+          node.properties = node.properties || {};
+          node.properties.droppedImage = info;
+          await registerDroppedImage(info);
+          updateClearImageBtnVisibility();
+          // Play前（PixiJS未初期化）でもプレビューに反映できるよう、必要ならここで初期化する
+          // （Playボタンの初期化シーケンスと同じ。WebGLコンテキスト枯渇を防ぐため、
+          //  それ以外のタイミング＝グラフ復元時には初期化しない設計を踏襲する）
+          if (!pixiApp) {
+            const wv=parseInt(node.widgets?.find(w=>w.name==="width")?.value??512);
+            const hv=parseInt(node.widgets?.find(w=>w.name==="height")?.value??512);
+            initPixiApp(wv, hv);
+            resizeRenderer(wv, hv);
+            applyBgColor();
+            rebuildParticles();
+          }
+          await loadBackgroundSprite();
+          applyFilter();
+          if (!animating && pixiApp) pixiApp.render();
+          node.setDirtyCanvas(true, false);
+        } catch (e) {
+          console.error("[ParticleRenderer] dropped image upload failed:", e);
+        }
+      }
+
+      async function clearDroppedImage() {
+        if (!node.properties?.droppedImage) return;
+        delete node.properties.droppedImage;
+        try { await registerDroppedImage(null); } catch (_) {}
+        await loadBackgroundSprite();
+        applyFilter();
+        if (!animating && pixiApp) pixiApp.render();
+        node.setDirtyCanvas(true, false);
+      }
+
+      // ComfyUI標準の「Run」実行直前（app.queuePromptラッパー、ファイル末尾のノード拡張登録
+      // 部分を参照）から呼ばれる。image入力が外部接続されており、かつ autoCaptureOnRun が
+      // ONの時だけ、ユーザーが手動でCaptureボタンを押さなくても現在のフレームを自動キャプチャする
+      node._particleAutoCaptureBeforeRun = async function () {
+        if (!autoCaptureOnRun || !hasExternalImageLink() || !pixiApp) return;
+        try { await sendCapture(); }
+        catch (e) { console.error("[ParticleRenderer] auto-capture before run failed:", e); }
+      };
+
+      // 最新のComfyUIフロントエンド（Vue移行後）では、通常のグラフキャンバス上のノードに対して
+      // LiteGraph標準フック node.onDragOver/onDragDrop が呼ばれない（App Mode等の特殊なUIでしか
+      // 使われない）ため、addDOMWidget で追加した透明なオーバーレイ要素にネイティブの
+      // drag&drop イベントを直接バインドする（comfyui-cncc の dropzone 実装を参考にした方式）。
+      // 通常時は pointer-events:none にしてノード操作を一切妨げず、ウィンドウ全体で
+      // ファイルドラッグが始まった間だけ pointer-events:auto に切り替えてドロップを受け付ける。
+      const dropOverlay = document.createElement("div");
+      dropOverlay.style.cssText =
+        "position:absolute;pointer-events:none;" +
+        "box-sizing:border-box;border:2px dashed transparent;border-radius:4px;z-index:5;";
+
+      // dragenter/dragleave のカウンタ方式は、要素の重なりやブラウザ実装によって
+      // 対応関係が崩れやすく（dragleaveが発火しない等）、pointer-events:auto のまま
+      // 固着してノード操作全体をブロックしてしまう不具合があった（実機で確認済み）。
+      // dragover が継続している間だけアクティブにし、一定時間 dragover が来なければ
+      // 自動的に非アクティブへ戻すタイムアウト方式にする（dragleave/dropの発火有無に
+      // 依存せず、ドラッグ操作が終わればフェイルセーフで必ず復旧する）。
+      let dropOverlayTimer = null;
+      function setDropOverlayActive(active) {
+        dropOverlay.style.pointerEvents = active ? "auto" : "none";
+        if (!active) dropOverlay.style.borderColor = "transparent";
+      }
+      function onWindowDragOver(e) {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
+        setDropOverlayActive(true);
+        clearTimeout(dropOverlayTimer);
+        dropOverlayTimer = setTimeout(() => setDropOverlayActive(false), 500);
+      }
+      function onWindowDrop() {
+        clearTimeout(dropOverlayTimer);
+        setDropOverlayActive(false);
+      }
+      window.addEventListener("dragover", onWindowDragOver);
+      window.addEventListener("drop", onWindowDrop);
+
+      dropOverlay.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropOverlay.style.borderColor = hasExternalImageLink() ? "transparent" : "#3fae4a";
+      });
+      dropOverlay.addEventListener("dragleave", (e) => {
+        e.stopPropagation();
+        dropOverlay.style.borderColor = "transparent";
+      });
+      dropOverlay.addEventListener("drop", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        clearTimeout(dropOverlayTimer);
+        setDropOverlayActive(false);
+        if (hasExternalImageLink()) return; // 外部接続優先、黙って無視
+        const file = Array.from(e.dataTransfer?.files ?? []).find(f => f.type.startsWith("image/"));
+        if (file) handleDroppedFile(file);
+      });
+
+      const dropOverlayWidget = node.addDOMWidget("particle_drop_overlay", "particle_drop_overlay", dropOverlay, {
+        serialize: false,
+        getValue() { return null; },
+        setValue() {},
+      });
+      // レイアウトに影響を与えず（高さ0）、要素自身は position:absolute でノード全体を覆う
+      dropOverlayWidget.computeSize = function () { return [node.size[0] || 560, 0]; };
 
       // ---- 複数発生点 ----
       let emitters = (node.properties?.emitters)
@@ -845,6 +1019,15 @@ app.registerExtension({
         ctx.beginPath(); ctx.arc(dir.x,dir.y,7,0,Math.PI*2); ctx.fill();
         ctx.fillStyle="rgba(255,220,50,0.85)"; ctx.font="10px sans-serif"; ctx.textBaseline="bottom";
         ctx.fillText(`${t("strength")}: ${getStrength(getSelEm()).toFixed(1)}`,dir.x+9,dir.y);
+
+        // 画像ドロップ用オーバーレイをプレビュー矩形（PREVIEW_X, py, pw, ph）に正確に一致させる。
+        // dropOverlay の DOM widget コンテナは、そのウィジェット自身の last_y を原点として
+        // 配置されるため、プレビュー矩形の座標からその原点ぶんを差し引いて top を求める。
+        const overlayOriginY = dropOverlayWidget.last_y ?? getWidgetsBottom();
+        dropOverlay.style.left   = PREVIEW_X + "px";
+        dropOverlay.style.top    = (py - overlayOriginY) + "px";
+        dropOverlay.style.width  = pw + "px";
+        dropOverlay.style.height = ph + "px";
       };
 
       // ================================================================
@@ -872,38 +1055,40 @@ app.registerExtension({
         }
         rebuildParticles();
 
-        // filterOnBg=ON または type=none で image 接続がある場合は
-        // queuePrompt で Python を先に実行し input_images を最新化してから背景を読む
-        const _type = node.widgets?.find(w=>w.name==="particle_type")?.value??"smoke";
-        const _hasImageLink = node.inputs?.find(inp=>inp.name==="image")?.link != null;
-        if (_hasImageLink && (filterOnBg || _type === "none")) {
-          await new Promise(resolve => {
-            const timer = setTimeout(resolve, 8000); // 8秒でタイムアウト
-            const prev = node.onExecuted;
-            node.onExecuted = async function(data) {
-              clearTimeout(timer);
-              node.onExecuted = prev;
-              await prev?.apply(this, arguments);
-              resolve();
-            };
-            app.queuePrompt(0);
-          });
-        }
-
+        // Play時はワークフローをRunしない。filterOnBg=ON/type=noneでのimage合成は
+        // Python側に既にある最新のinput_images（直近のワークフロー実行結果）をそのまま使う。
         await loadBackgroundSprite();
         applyFilter();
         animating=true; lastTime=0; requestAnimationFrame(animate);
       };
 
-      const stopBtn = makeSmallButton(t("stopCapture"), "#4a90d9", t("stopCaptureTitle"));
-      stopBtn.onclick = async () => {
+      const stopBtn = makeSmallButton(t("stop"), "#4a90d9", t("stopTitle"));
+      stopBtn.onclick = () => {
         if (!animating) return;
         animating=false;
         cancelAnimationFrame(animFrameId);
         for (const ps of particleSystems) ps.update(0);
-        try { await sendCapture(); app.queuePrompt(0); }
+        if (pixiApp) pixiApp.render();
+        node.setDirtyCanvas(true, false);
+      };
+
+      // 再生中・停止中どちらでも、現在のフレームを独立してキャプチャできる
+      const captureBtn = makeSmallButton(t("capture"), "#8a5ac9", t("captureTitle"));
+      captureBtn.onclick = async () => {
+        try { await sendCapture(); }
         catch(e) { console.error("[ParticleRenderer] capture failed:", e); }
       };
+
+      // ドロップした画像がある時だけ表示するクリアボタン（外部接続時は元々ドロップを無視するため不要）
+      const clearImageBtn = makeSmallButton(t("clearDroppedImage"), "#8a4a4a", t("clearDroppedImageTitle"));
+      clearImageBtn.style.display = "none";
+      clearImageBtn.onclick = async () => {
+        await clearDroppedImage();
+        updateClearImageBtnVisibility();
+      };
+      function updateClearImageBtnVisibility() {
+        clearImageBtn.style.display = node.properties?.droppedImage ? "" : "none";
+      }
 
       const scatterBtn = makeSmallButton(scatterMode ? t("scatterModeOn") : t("scatterModeOff"), scatterMode ? "#8a4a8a" : "#333344", t("scatterModeTitle"));
       scatterBtn.onclick = () => {
@@ -941,6 +1126,8 @@ app.registerExtension({
 
       btnRow1.appendChild(playBtn);
       btnRow1.appendChild(stopBtn);
+      btnRow1.appendChild(captureBtn);
+      btnRow1.appendChild(clearImageBtn);
       btnRow1.appendChild(scatterBtn);
 
       // ---- 2行目: フィルタライブラリ（左）+ 背景色（右端）----
@@ -1075,6 +1262,20 @@ app.registerExtension({
         node.setDirtyCanvas(true, false);
       };
       btnRow2Left.appendChild(filterOnBgBtn);
+
+      // image入力が外部接続されている時、Run実行直前に現在のフレームを自動キャプチャするトグル
+      const autoCaptureBtn = makeSmallButton(
+        autoCaptureOnRun ? t("autoCaptureOn") : t("autoCaptureOff"),
+        autoCaptureOnRun ? "#4a8a4a" : "#333344",
+        t("autoCaptureTitle")
+      );
+      autoCaptureBtn.onclick = () => {
+        autoCaptureOnRun = !autoCaptureOnRun;
+        autoCaptureBtn.textContent = autoCaptureOnRun ? t("autoCaptureOn") : t("autoCaptureOff");
+        autoCaptureBtn.style.background = autoCaptureOnRun ? "#4a8a4a" : "#333344";
+        saveAutoCaptureOnRun();
+      };
+      btnRow2Left.appendChild(autoCaptureBtn);
 
       // ブレンドモード ドロップダウン
       const blendModeSelect = document.createElement("select");
@@ -1235,6 +1436,11 @@ app.registerExtension({
         if (node.properties?.particleCharSet !== undefined) {
           particleCharSet = node.properties.particleCharSet;
         }
+        if (node.properties?.droppedImage?.filename && !hasExternalImageLink()) {
+          // ワークフロー再読み込み時、サーバー側の dropped_images はメモリ上にしか無いため再登録する
+          registerDroppedImage(node.properties.droppedImage);
+        }
+        updateClearImageBtnVisibility();
         // COLOR widget の null 値を確実に修正する（標準 + MTB 両方）
         const col = colorStops[selectedStopIdx]?.color;
         node.widgets?.forEach(w => {
@@ -1280,6 +1486,9 @@ app.registerExtension({
       const origOnRemoved=node.onRemoved;
       node.onRemoved=function(){
         origOnRemoved?.apply(this,arguments);
+        window.removeEventListener("dragover", onWindowDragOver);
+        window.removeEventListener("drop", onWindowDrop);
+        clearTimeout(dropOverlayTimer);
         animating=false;
         cancelAnimationFrame(animFrameId);
         for (const ps of particleSystems) ps.dispose();

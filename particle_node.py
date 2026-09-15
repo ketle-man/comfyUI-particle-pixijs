@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import torch
 import base64
@@ -6,6 +7,7 @@ import re
 from PIL import Image
 import io
 import server
+import folder_paths
 from aiohttp import web
 
 
@@ -13,9 +15,29 @@ from aiohttp import web
 
 captured_images = {}  # node_id -> PIL Image（最後のキャプチャを保持し続ける）
 input_images = {}    # node_id -> base64 PNG string（最新の入力画像）
+dropped_images = {}  # node_id -> {"filename": str, "subfolder": str}（ノードにドロップされた画像。image入力が未接続のときのみ使う）
 
 _VALID_NODE_ID = re.compile(r'^[\w\-]{1,64}$')
 _MAX_PAYLOAD_BYTES = 50 * 1024 * 1024  # 50MB
+
+
+def _resolve_safe_input_path(filename, subfolder=""):
+    """input ディレクトリ配下のファイルパスだけを許可して解決する。
+    filename/subfolder はブラウザ側から渡される値のため、`..` や絶対パスによる
+    input ディレクトリ外への脱出（パストラバーサル）を拒否する。不正または
+    存在しない場合は None を返す。"""
+    if not filename or os.sep in filename or (os.altsep and os.altsep in filename) or filename in (".", ".."):
+        return None
+    subfolder = subfolder or ""
+    if os.path.isabs(subfolder):
+        return None
+    input_dir = os.path.realpath(folder_paths.get_input_directory())
+    candidate = os.path.realpath(os.path.join(input_dir, subfolder, filename))
+    if candidate != input_dir and not candidate.startswith(input_dir + os.sep):
+        return None
+    if not os.path.isfile(candidate):
+        return None
+    return candidate
 
 
 @server.PromptServer.instance.routes.post("/particle/capture")
@@ -62,6 +84,30 @@ async def particle_get_input(request):
     return web.json_response({"image": img})
 
 
+@server.PromptServer.instance.routes.post("/particle/drop_image")
+async def particle_drop_image(request):
+    try:
+        data = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        return web.json_response({"status": "invalid_json"}, status=400)
+
+    node_id = data.get("node_id", "default")
+    if not _VALID_NODE_ID.match(str(node_id)):
+        return web.json_response({"status": "invalid_node_id"}, status=400)
+
+    filename = data.get("filename")
+    if filename:
+        filename = str(filename)
+        subfolder = str(data.get("subfolder", ""))
+        if _resolve_safe_input_path(filename, subfolder) is None:
+            return web.json_response({"status": "invalid_path"}, status=400)
+        dropped_images[node_id] = {"filename": filename, "subfolder": subfolder}
+    else:
+        dropped_images.pop(node_id, None)
+
+    return web.json_response({"status": "ok"})
+
+
 class ParticleRendererNode:
     """
     PixiJS パーティクルを Canvas に描画し、任意のタイミングで
@@ -91,6 +137,19 @@ class ParticleRendererNode:
     OUTPUT_NODE = True
 
     def render(self, particle_type, particle_color, width, height, particle_count, node_id, image=None):
+        # image 入力が未接続のときのみ、ノードにドロップされた画像で補う（外部接続優先）
+        if image is None:
+            dropped = dropped_images.get(node_id)
+            if dropped:
+                img_path = _resolve_safe_input_path(dropped.get("filename", ""), dropped.get("subfolder", ""))
+                if img_path:
+                    try:
+                        dropped_pil = Image.open(img_path).convert("RGB")
+                        dropped_np = np.array(dropped_pil).astype(np.float32) / 255.0
+                        image = torch.from_numpy(dropped_np).unsqueeze(0)
+                    except OSError:
+                        pass
+
         # 最後にキャプチャされた画像を使用（消去しない → 手動実行でも同じ画像が返る）
         raw = captured_images.get(node_id, None)
 
@@ -142,17 +201,23 @@ class ParticleRendererNode:
 
     @classmethod
     def IS_CHANGED(cls, node_id="particle_0", **kwargs):
-        # キャプチャが存在するときだけ変化扱いにする
+        # キャプチャ or ドロップ画像が存在するときだけ変化扱いにする
         # （毎回 time.time() にすると不要な再実行が多発するため）
         import hashlib
         raw = captured_images.get(node_id)
-        if raw is None:
+        dropped = dropped_images.get(node_id)
+        if raw is None and dropped is None:
             return "no_capture"
-        # 画像データのハッシュを返す → 内容が変わったときだけ再実行
-        img = raw["image"] if isinstance(raw, dict) else raw
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return hashlib.md5(buf.getvalue(), usedforsecurity=False).hexdigest()
+        parts = []
+        if raw is not None:
+            # 画像データのハッシュを返す → 内容が変わったときだけ再実行
+            img = raw["image"] if isinstance(raw, dict) else raw
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            parts.append(hashlib.md5(buf.getvalue(), usedforsecurity=False).hexdigest())
+        if dropped is not None:
+            parts.append(f"{dropped.get('subfolder', '')}/{dropped.get('filename', '')}")
+        return "|".join(parts)
 
 
 NODE_CLASS_MAPPINGS = {

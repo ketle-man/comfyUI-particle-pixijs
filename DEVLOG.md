@@ -1336,3 +1336,164 @@ cleanup は rafId が無い場合の cancelAnimationFrame をガードし、最�
 
 **インストール先同期**: `robocopy web <ComfyUI_6>/custom_nodes/comfyUI-particle-pixijs/web /E /XF *.bak` で反映済み。
 
+---
+
+## セッション 16
+
+### Play / Stop & Capture でワークフローをRunしないようにする
+
+**目的**: `web/particle_widget.js` の Play ボタン・Stop & Capture ボタンが、内部で `app.queuePrompt(0)` を呼びワークフロー全体を実行（Run）してしまっていたのを止める。ユーザーが意図しないタイミングでキューに積まれるのを避けたいという要望。
+
+**変更内容**:
+- **Stop & Capture** (`stopBtn.onclick`): `await sendCapture(); app.queuePrompt(0);` から `app.queuePrompt(0)` を削除。キャプチャ画像は従来通り `/particle/capture` へPOSTされ Python 側に保存されるが、ワークフロー実行はトリガーしない。
+- **Play** (`playBtn.onclick`): `filterOnBg=ON` または `particle_type=none` かつ image 入力接続ありの場合に、`node.onExecuted` を差し替えて `app.queuePrompt(0)` の完了（または8秒タイムアウト）を待ってから `loadBackgroundSprite()` する、という「Python側のinput_imagesを事前に最新化する」ロジックを丸ごと削除。`loadBackgroundSprite()` は単純に直接呼ぶだけにした。これにより `loadBackgroundSprite()` が参照する `/particle/input/{node_id}` は、直近のワークフロー実行結果（既存データ）をそのまま使うことになる。
+
+**影響**: image 入力を繋ぎ変えた・アップロードし直した直後に一度もワークフローをRunしていない状態でPlayを押すと、背景に古い（または無い）画像が使われる可能性がある。その場合はユーザーが明示的にRunしてからPlayする運用になる。
+
+**検証**: 実機ComfyUI（ポート8189）+ Kapture のネットワーク監視で確認。
+- Stop & Capture押下 → 発生したリクエストは `POST /particle/capture` のみ、`/prompt` へのリクエストなし、キューは「0 active」のまま。
+- `BG+Filter: ON` の状態でPlay押下 → 発生したリクエストは `GET /particle/input/particle_0` のみ（既存データ取得）、`/prompt` へのリクエストなし。背景画像とパーティクルは正常に合成・再生された。
+
+**インストール先同期**: `robocopy web <ComfyUI_6>/custom_nodes/comfyUI-particle-pixijs/web /E /XF *.bak` で反映済み。
+
+---
+
+## セッション 17
+
+### ノードへの画像ドラッグ&ドロップ対応（image入力への外部接続を優先）
+
+**目的**: Particle Rendererノードに画像ファイルを直接ドラッグ&ドロップして開けるようにする。`image`入力（`IMAGE`型、接続専用のoptional input）に既に外部ノード（Load Image等）が接続されている場合は、その外部接続を常に優先し、ドロップは黙って無視する。
+
+**設計方針**（ユーザーとの相談で決定）:
+- ドロップした画像はComfyUI標準の `/upload/image` API でサーバーの `input` フォルダへ保存し、ワークフローJSON（`node.properties`）にはファイル名だけを保持する（data URLをプロパティに埋め込む既存のカスタムテクスチャ方式より軽量）。
+- 外部接続がある状態でのドロップは黙って無視する（トースト通知等は出さない）。
+
+**`particle_node.py` 変更**:
+- `dropped_images = {}`（node_id → `{"filename", "subfolder"}`）をメモリ上のキャッシュとして新設。
+- 新規エンドポイント `POST /particle/drop_image`: JSから `{node_id, filename, subfolder}` を受け取り `dropped_images` に登録（`filename` 省略時はエントリ削除）。
+- `render()`: `image` 引数が `None`（＝image入力が未接続）のときだけ `dropped_images` からファイルを読み込み `image` にフォールバックする。外部接続があれば `image` は `None` にならないため、既存ロジックを一切変更せずに「外部接続優先」を実現。
+- `IS_CHANGED`: `dropped_images` のfilename/subfolderもハッシュ材料に含め、ドロップ画像だけが変わった場合も再実行を検知できるようにした。
+- **セキュリティ**: 自動レビューでパストラバーサル脆弱性（`os.path.join(input_dir, subfolder, filename)` をクライアント値のまま実行）を指摘され、`_resolve_safe_input_path()` を追加。`filename` にパス区切り文字を含む場合や、`os.path.realpath` 解決後の結果がinputディレクトリ配下から外れる場合は拒否する。`/particle/drop_image` での保存時と `render()` での読み込み時の両方で検証する二重防御。
+
+**`web/particle_widget.js` 変更**:
+- `hasExternalImageLink()` / `uploadDroppedImage(file)`（`/upload/image` へPOST）/ `registerDroppedImage(info)`（`/particle/drop_image` へPOST）/ `handleDroppedFile(file)` を新設。
+- `node.onDragOver` / `node.onDragDrop`（LiteGraph標準フック）をノードインスタンスに追加。外部接続があれば両方とも `false` を返し、ComfyUI側のドロップ処理（新規ノード生成など）にも一切割り込まない。
+- `loadBackgroundSprite()`: 画像ソースの優先順位を「image入力リンクあり→`/particle/input/{node_id}`」「リンクなし＋`droppedImage`あり→`/view?filename=...&type=input&subfolder=...`」に拡張。ドロップ直後、Runしなくてもプレビューに即反映される。
+- `node.onConfigure`: ワークフロー再読み込み時、`node.properties.droppedImage` があれば `registerDroppedImage()` でサーバー側キャッシュ（プロセスメモリ上にしかない）を再登録する。
+
+**検証**: 実機ComfyUI（ポート8189）+ Kapture の `evaluate` で、リンク無しのテストノードを作成し `node.onDragDrop({dataTransfer:{files:[file]}}))` を直接呼び出して確認。
+- リンク無し × 有効なPNGドロップ → `node.properties.droppedImage` 設定 → Runすると出力（Preview Image）にドロップ画像の内容が反映されることを確認。
+- リンクあり（Load Image接続）の状態でドロップ → `onDragOver`/`onDragDrop` が共に `false` を返し `droppedImage` は変化せず、Runした出力も外部接続（Load Image）の画像のまま優先されることを確認。
+- 不正なPNGバイナリをドロップした際は `PIL.Image.open` が例外を出して実行エラーになる（アップロード自体は成功するが画像として開けない）ことも実機で確認 — テストデータの問題であり実装のバグではないことを切り分け済み。
+
+**インストール先同期**: `robocopy` で `web/` と `particle_node.py` の両方をインストール先へ反映済み。Python側の変更はComfyUIサーバー再起動が必要（カスタムノードのPythonモジュールはサーバー起動時に一度だけimportされるため）。
+
+---
+
+## セッション 18
+
+### 画像ドロップ機能の修正2件（実機の生ドロップ操作で発覚）
+
+セッション17実装後、実機（ユーザー操作）でテストしたところ2件の不具合が見つかり、修正した。
+
+**不具合1: 外部接続がある状態でドロップするとブラウザの別タブでファイルが開いてしまう**
+
+`node.onDragOver` が `hasExternalImageLink()` の場合に `false` を返す実装だったため、ComfyUI側が「このノードはドロップを受け付けない」と判定して `preventDefault()` されず、ブラウザ標準の「ファイルを別タブで開く」動作にフォールバックしていた。「外部接続優先で黙って無視」は本来「見た目上何も起きない」という意図であり、「ブラウザ標準動作に委ねる」ことではないため、`onDragOver` は常に `true` を返すよう変更し、「無視する」判断は `onDragDrop` 側で（イベント自体は消費しつつ）何もしない形に変更した。
+
+**不具合2（本質的な原因）: 外部接続を外してもプレビューエリアへのドロップが機能しない**
+
+`node.onDragOver`/`node.onDragDrop`というLiteGraph標準フックそのものが、最新のComfyUIフロントエンド（Vue移行後、`comfyui_frontend_package` 1.51.10で確認）の通常のグラフキャンバス上のノードに対しては呼ばれない（`GraphView-*.js` を調査したところ、この2つのフックは「App Mode」という特殊なUIモード内でのみ参照されており、通常のノード表示では使われていない）ことが判明。ユーザーが実際にドラッグ操作をした際のログ採取で `node.onDragOver` 自体は複数回呼ばれていた（＝上記不具合1のケース）ことから、フック自体が無反応というわけではなく、外部接続なしの状態で機能しなかった根本原因はさらに別にあると推測されたが、ユーザー提供の参考実装 `C:\Users\statsu-11\Desktop\now_work\CNCC\comfyui-cncc`（`web/js/cncc_node.js` の `buildDropZoneWidget()`）を確認したところ、そちらは `node.onDragOver`/`onDragDrop` を一切使わず、`addDOMWidget` で追加した専用DOM要素に直接ネイティブの `dragenter`/`dragover`/`dragleave`/`drop` イベントをバインドする方式を採っていた。この方式に全面的に切り替えた。
+
+**修正内容（`particle_widget.js`）**:
+- `node.onDragOver`/`node.onDragDrop` を削除。
+- 透明な `dropOverlay` div を新設し、`node.addDOMWidget("particle_drop_overlay", ...)` で追加（`computeSize` は `[node.size[0], 0]` でレイアウトに影響を与えない）。要素自体は `position:absolute; top:0; left:0; width:100%;` とし、`node.onDrawForeground` の最後で毎フレーム `height = node.size[1]+"px"` に更新してノード全体を覆う。
+- 通常時は `pointer-events:none` にして、下のLiteGraph canvas操作（エミッタハンドルのドラッグ等）を一切妨げない。`window` レベルの `dragenter`/`dragleave`/`drop`（キャプチャフェーズ）でファイルのドラッグ開始・終了を検知し、その間だけ `dropOverlay.style.pointerEvents = "auto"` に切り替える（`dragenter`/`dragleave` の入れ子カウント `dropDragDepth` で多重判定）。
+- `dropOverlay` 自身の `dragover`/`drop` で `preventDefault()`+`stopPropagation()`。`drop` 時、外部接続があれば何もしない（黙って無視）、なければ `handleDroppedFile()` を呼ぶ。
+- `node.onRemoved` で `window` に登録した3つのリスナーを解除するようにした（ノード削除時のリーク防止）。
+
+**検証**（実機ComfyUI・ポート8189、Kaptureの `evaluate` でDOM調査＋合成 `DragEvent` で確認）:
+- `.dom-widget`（ComfyUIがDOM widgetに使う親コンテナ）が `position:fixed` + `transform:scale(...)` で管理されており、`overflow:visible` であることを確認 → 子要素を `position:absolute` で親のサイズを超えて配置できる前提を確認した上で実装。
+- 通常時（ドラッグしていない時）は `document.elementFromPoint()` がオーバーレイをスキップして `#graph-canvas` を返す（＝マウス操作に無干渉）ことを確認。
+- `window` に合成 `dragenter` を発火した状態で `elementFromPoint()` を呼ぶと `dropOverlay` 自身がヒットすることを確認。
+- 外部接続あり × ドロップ → `overPrevented`/`dropPrevented` ともに `true`（ブラウザの別タブ開きを防止）、`droppedImage` は変化しないことを確認。
+- 外部接続なし × 有効なPNGドロップ → `node.properties.droppedImage` 設定 → **Playでプレビューに即座に反映**（実際に4x4の赤色テスト画像でプレビュー全体が赤くなることを確認）→ Stop&Captureで新規キャプチャ→Runした出力（Preview Image）にも赤色画像が反映されることを確認。
+- 過去に `bg_baked=True`（PixiJS側で背景合成済み）のキャプチャが `captured_images` に残っていると、`render()` は `bg_baked` を優先するためドロップ画像が出力に反映されずに見える場合がある（ドロップ自体は正常に効いており `/particle/input/{node_id}` で確認可能）。バグではなく既存仕様（Stop&Capture以降のキャッシュ優先）による見え方の問題として整理。
+
+**教訓**: 最新のComfyUI（Vue移行後）でカスタムノードにファイルドロップを実装する場合、`node.onDragOver`/`node.onDragDrop` という古典的なLiteGraphフックは通常のグラフキャンバス上では機能しない前提で設計し、`addDOMWidget` で追加した実DOM要素にネイティブのdrag&dropイベントを直接バインドする方式を使うこと。
+
+**インストール先同期**: `robocopy` で `web/` をインストール先へ反映済み。
+
+### 実機フィードバックによる3件の追加修正
+
+上記の実装をユーザーが実機（生のドラッグ操作）で試したところ、3件の指摘があり対応した。
+
+**1. 初回ドロップ時はPlayを押すまでプレビューに反映されない（2回目以降は即反映）**
+
+原因: PixiJS（`pixiApp`）は「▶Play」ボタン押下時に初めて初期化される設計（グラフ復元時のWebGLコンテキスト枯渇を防ぐため）。`handleDroppedFile()` は `loadBackgroundSprite()` を呼ぶだけで、`pixiApp` が未初期化（`filterWrapper` が `null`）だと `loadBackgroundSprite()` は何もせず早期returnしていた。一度Playを押した後の2回目のドロップでは `pixiApp` が既に存在するため正しく反映されていた。
+修正: `handleDroppedFile()` 内で `pixiApp` が無ければ、Playボタンと同じ初期化シーケンス（`initPixiApp`→`resizeRenderer`→`applyBgColor`→`rebuildParticles`）を先に実行してから `loadBackgroundSprite()`+`applyFilter()` を呼ぶようにした。
+
+**2. ドロップ可能エリアがプレビューエリアより大きい（ノード下端をはみ出す緑の点線）**
+
+原因: `dropOverlay` の高さをノード全体の高さ（`node.size[1]`）にしていたため、DOM widgetとして挿入された位置（Y座標オフセット）から`node.size[1]`ぶん下に伸び、実際のプレビュー矩形よりかなり下まではみ出していた。
+修正: `node.onDrawForeground` の最後で、`dropOverlay` の `left/top/width/height` をプレビュー矩形の実座標（`PREVIEW_X, py, pw, ph`。`py`=`getPreviewY()` 等）に正確に一致させるよう変更。`top` は `py - overlayOriginY`（`overlayOriginY` は `dropOverlayWidget.last_y`、DOM widgetコンテナ自身のグラフ座標系での原点）として、ウィジェット挿入位置からプレビュー矩形位置までの差分だけオフセットする。実機で `dragenter`/`dragover` を発火させてボーダー色を可視化し、プレビューの黒枠と緑点線が正確に一致することを確認。
+
+**3. Play/Stop&Captureのボタン構成を分離**
+
+ユーザーから「Play/Stopはパーティクル処理のみにして、Captureは独立させたい」との要望。3ボタン構成（Play/Stop/Capture）に変更。
+- **Stop**（旧: Stop & Capture）: アニメーション停止のみ。`sendCapture()` は呼ばない。
+- **Capture**（新設）: 現在のフレームを独立してキャプチャする。再生中・停止中どちらでも呼び出し可能（`animating` のガードなし）。
+- i18nキー `stopCapture`/`stopCaptureTitle` を `stop`/`stopTitle`/`capture`/`captureTitle` に置き換え（en/ja/zh）。
+
+**検証**（実機ComfyUI・ポート8189、ネットワーク監視）:
+- 初回ドロップ（Play未実行）→ プレビューに即座に赤色画像が反映されることを確認（2回目でなくても機能）。
+- ドラッグ中のボーダー表示位置が、プレビューの黒枠と正確に一致することをスクリーンショットで確認。
+- Play→Stop→ネットワーク監視でリクエストなし（キャプチャされない）→Capture→`POST /particle/capture` が発生することを確認。
+
+**インストール先同期**: `robocopy` で `web/`（`particle_widget.js`, `i18n.js`）をインストール先へ反映済み。
+
+### 追加修正: ドロップオーバーレイの pointer-events が auto のまま固着し、エミッタハンドル操作ができなくなる不具合
+
+ユーザーから「パーティクルハンドルの操作ができない」と報告があり、実機で `dropOverlay` の状態を直接確認したところ、`pointer-events: auto` のまま固まっていた（`document.elementFromPoint()` がオーバーレイ自身を返し、下の `#graph-canvas` に一切マウス操作が届かない状態）。
+
+**原因**: `dragenter`/`dragleave` のカウンタ（`dropDragDepth`）でオーバーレイの有効/無効を管理していたが、`dragenter` と `dragleave` の対応関係はブラウザの実装や要素の重なり方次第で崩れやすく（何らかの理由で `dragleave` が発火しない、または `drop` に到達しない操作があった場合）、カウンタが0に戻らず `pointer-events: auto` のまま固着してしまう欠陥があった。一度この状態になると、ページをリロードするまでノード操作全体（エミッタハンドルのドラッグ含む）がブロックされる。
+
+**修正**: `window` の `dragenter`/`dragleave` カウンタ方式を廃止し、`window` の `dragover`（ファイルドラッグ中は継続的に発火し続ける）を監視して、発火のたびにオーバーレイを有効化しつつ500msのタイマーをリセットするタイムアウト方式に変更。`drop` またはタイムアウト（＝一定時間 `dragover` が来ない＝ドラッグが終わった）のいずれかで確実に非アクティブへ戻るため、`dragleave`/`drop` の発火有無に依存しない。
+
+**検証**（実機・Kaptureの `evaluate`）:
+- ファイルを含む `DataTransfer` で `window` に `dragover` を1回発火 → `pointer-events: auto` になることを確認。
+- その後 `drop` を一切発火させず1秒待機 → `pointer-events: none` に自動復帰することを確認（フェイルセーフが機能）。
+- 通常時（ドラッグしていない状態）は `document.elementFromPoint()` がプレビュー中央で `#graph-canvas` を返す（＝マウス操作がLiteGraphキャンバスに正しく届く）ことを再確認。
+
+**インストール先同期**: `robocopy` で `web/particle_widget.js` をインストール先へ反映済み。
+
+### 追加機能: ドロップ画像のクリアボタン
+
+ドロップした画像を解除するUIが無かったため、「Clear Image」ボタンを追加した。
+
+**`particle_node.py`**: 変更なし（既存の `/particle/drop_image` は `filename` が空/未指定なら `dropped_images` からエントリを削除する設計だったため、そのまま利用）。
+
+**`particle_widget.js`**:
+- `clearDroppedImage()`: `node.properties.droppedImage` を削除し、`registerDroppedImage(null)` でサーバー側の `dropped_images[node_id]` もクリア、`loadBackgroundSprite()`+`applyFilter()` でプレビューを更新する。
+- `clearImageBtn`（🗑 Clear Image）をボタン行（Play/Stop/Captureの隣）に追加。`node.properties?.droppedImage` の有無に応じて `updateClearImageBtnVisibility()` で表示/非表示を切り替える（ドロップ画像が無い時は非表示、常時クリック可能にはしない）。この更新関数は「ドロップ成功時」（`handleDroppedFile`）と「ワークフロー復元時」（`node.onConfigure`）の両方から呼ぶ。
+- i18nキー `clearDroppedImage`/`clearDroppedImageTitle` を追加（en/ja/zh）。
+
+**検証**（実機・ネットワーク監視）: 外部接続なしでドロップ→「Clear Image」ボタンが表示される→クリック→`node.properties.droppedImage` が削除されボタンが非表示になる→ネットワークログで2回目の `POST /particle/drop_image`（`filename: null`）が発生し200が返ることを確認。
+
+**インストール先同期**: `robocopy` で `web/`（`particle_widget.js`, `i18n.js`）をインストール先へ反映済み。
+
+### 追加機能: 「Run時に自動キャプチャ」トグル
+
+image入力が外部接続されている運用（Load Image等からパーティクル効果を合成するケース）で、ComfyUI標準の「Run」ボタンを押すたびに手動でCaptureボタンを押す必要があったのを解消するため、Run実行直前に自動でキャプチャするトグルを追加した（デフォルトON、ユーザーと相談の上で決定）。
+
+**`particle_widget.js`**:
+- `autoCaptureOnRun`（`node.properties.autoCaptureOnRun`、デフォルト`true`）を新設。
+- 各ノードインスタンスに `node._particleAutoCaptureBeforeRun` という非同期関数を登録。`autoCaptureOnRun` がON、image入力が外部接続されている、かつ `pixiApp` が初期化済みの場合のみ `sendCapture()` を実行する（それ以外は何もしない）。
+- `beforeRegisterNodeDef`（ノードタイプ登録時に1回だけ実行される場所）で `app.queuePrompt` を1回だけラップし、実際のキュー投入前にグラフ内の全 `ParticleRenderer` ノードの `_particleAutoCaptureBeforeRun` を順に await する。`app.__particleRendererQueueWrapped` フラグで多重ラップを防止。
+- `autoCaptureBtn`（⚡ Auto-Capture: ON/OFF）をFilter/BG+Filterの行に追加。
+- i18nキー `autoCaptureOn`/`autoCaptureOff`/`autoCaptureTitle` を追加（en/ja/zh）。
+
+**検証**（実機・ネットワーク監視、ComfyUI標準の「Run」ボタンを実際にクリック）:
+- Auto-Capture: ON の状態でRun → `POST /particle/capture` → `POST /api/prompt` の順で発生することを確認（自動キャプチャが実行結果に反映される）。
+- Auto-Capture: OFF の状態でRun → `/particle/capture` は発生せず、直接 `/api/prompt` が送信されることを確認（既存動作を維持）。
+
+**インストール先同期**: `robocopy` で `web/`（`particle_widget.js`, `i18n.js`）をインストール先へ反映済み。
