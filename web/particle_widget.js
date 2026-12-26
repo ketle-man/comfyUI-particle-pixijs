@@ -60,7 +60,7 @@ app.registerExtension({
     nodeType.prototype.onNodeCreated = function () {
       onNodeCreated?.apply(this, arguments);
       const node = this;
-      node.size = [560, 860];
+      node.size = [560, 960];
 
       // ---- Offscreen Canvas ----
       const canvas = document.createElement("canvas");
@@ -218,6 +218,7 @@ app.registerExtension({
 
       function applyBgColor() {
         if (!pixiApp || !filterWrapper) return;
+        requestDraw(); // 停止中でも背景色の変更をプレビューに出す
         if (bgColorRect) {
           filterWrapper.removeChild(bgColorRect);
           bgColorRect.destroy();
@@ -423,7 +424,7 @@ app.registerExtension({
           await loadBackgroundSprite();
           applyFilter();
           if (!animating && pixiApp) pixiApp.render();
-          node.setDirtyCanvas(true, false);
+          requestDraw();
         } catch (e) {
           console.error("[ParticleRenderer] dropped image upload failed:", e);
         }
@@ -436,7 +437,7 @@ app.registerExtension({
         await loadBackgroundSprite();
         applyFilter();
         if (!animating && pixiApp) pixiApp.render();
-        node.setDirtyCanvas(true, false);
+        requestDraw();
       }
 
       // ComfyUI標準の「Run」実行直前（app.queuePromptラッパー、ファイル末尾のノード拡張登録
@@ -448,67 +449,69 @@ app.registerExtension({
         catch (e) { console.error("[ParticleRenderer] auto-capture before run failed:", e); }
       };
 
-      // 最新のComfyUIフロントエンド（Vue移行後）では、通常のグラフキャンバス上のノードに対して
-      // LiteGraph標準フック node.onDragOver/onDragDrop が呼ばれない（App Mode等の特殊なUIでしか
-      // 使われない）ため、addDOMWidget で追加した透明なオーバーレイ要素にネイティブの
-      // drag&drop イベントを直接バインドする（comfyui-cncc の dropzone 実装を参考にした方式）。
-      // 通常時は pointer-events:none にしてノード操作を一切妨げず、ウィンドウ全体で
-      // ファイルドラッグが始まった間だけ pointer-events:auto に切り替えてドロップを受け付ける。
-      const dropOverlay = document.createElement("div");
-      dropOverlay.style.cssText =
-        "position:absolute;pointer-events:none;" +
-        "box-sizing:border-box;border:2px dashed transparent;border-radius:4px;z-index:5;";
+      // ================================================================
+      // ノード UI のルート要素（ボタン列 + ステージ）
+      // Nodes 2.0（Vue ノード）では onDrawForeground / onMouseDown が呼ばれないため、
+      // プレビューと操作 UI はすべて DOM ウィジェット内の canvas（uiCanvas）で完結させる。
+      // クラシック表示でも同じ DOM ウィジェットを使う。
+      // ================================================================
+      const STAGE_MIN_H = 320;
+      const root = document.createElement("div");
+      root.style.cssText =
+        "position:relative;display:flex;flex-direction:column;width:100%;height:100%;" +
+        "box-sizing:border-box;overflow:hidden;";
 
-      // dragenter/dragleave のカウンタ方式は、要素の重なりやブラウザ実装によって
-      // 対応関係が崩れやすく（dragleaveが発火しない等）、pointer-events:auto のまま
-      // 固着してノード操作全体をブロックしてしまう不具合があった（実機で確認済み）。
-      // dragover が継続している間だけアクティブにし、一定時間 dragover が来なければ
-      // 自動的に非アクティブへ戻すタイムアウト方式にする（dragleave/dropの発火有無に
-      // 依存せず、ドラッグ操作が終わればフェイルセーフで必ず復旧する）。
-      let dropOverlayTimer = null;
-      function setDropOverlayActive(active) {
-        dropOverlay.style.pointerEvents = active ? "auto" : "none";
-        if (!active) dropOverlay.style.borderColor = "transparent";
-      }
-      function onWindowDragOver(e) {
-        if (!e.dataTransfer?.types?.includes("Files")) return;
-        setDropOverlayActive(true);
-        clearTimeout(dropOverlayTimer);
-        dropOverlayTimer = setTimeout(() => setDropOverlayActive(false), 500);
-      }
-      function onWindowDrop() {
-        clearTimeout(dropOverlayTimer);
-        setDropOverlayActive(false);
-      }
-      window.addEventListener("dragover", onWindowDragOver);
-      window.addEventListener("drop", onWindowDrop);
+      const stage = document.createElement("div");
+      stage.style.cssText = `position:relative;flex:1 1 0;min-height:${STAGE_MIN_H}px;overflow:hidden;`;
 
-      dropOverlay.addEventListener("dragover", (e) => {
+      // 絶対配置にして、canvas の固有サイズがレイアウトに影響しないようにする
+      const uiCanvas = document.createElement("canvas");
+      uiCanvas.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;touch-action:none;";
+      stage.appendChild(uiCanvas);
+
+      // ドロップ可能なことを示す枠（表示専用）
+      const dropFrame = document.createElement("div");
+      dropFrame.style.cssText =
+        "position:absolute;inset:0;pointer-events:none;box-sizing:border-box;" +
+        "border:2px dashed transparent;border-radius:4px;z-index:5;";
+
+      // 画像ファイルのドロップ。image 入力が外部接続中でもイベントは受けて無視する
+      // （本体へ渡すと LoadImage ノードが追加されてしまうため）
+      const hasImageFile = e => Array.from(e.dataTransfer?.items ?? [])
+        .some(it => it.kind === "file" && it.type.startsWith("image/"));
+      root.addEventListener("dragover", (e) => {
+        if (!hasImageFile(e)) return;
         e.preventDefault();
         e.stopPropagation();
-        dropOverlay.style.borderColor = hasExternalImageLink() ? "transparent" : "#3fae4a";
+        const accept = !hasExternalImageLink();
+        e.dataTransfer.dropEffect = accept ? "copy" : "none";
+        dropFrame.style.borderColor = accept ? "#3fae4a" : "transparent";
       });
-      dropOverlay.addEventListener("dragleave", (e) => {
-        e.stopPropagation();
-        dropOverlay.style.borderColor = "transparent";
+      root.addEventListener("dragleave", (e) => {
+        if (!root.contains(e.relatedTarget)) dropFrame.style.borderColor = "transparent";
       });
-      dropOverlay.addEventListener("drop", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        clearTimeout(dropOverlayTimer);
-        setDropOverlayActive(false);
-        if (hasExternalImageLink()) return; // 外部接続優先、黙って無視
+      root.addEventListener("drop", (e) => {
+        dropFrame.style.borderColor = "transparent";
         const file = Array.from(e.dataTransfer?.files ?? []).find(f => f.type.startsWith("image/"));
-        if (file) handleDroppedFile(file);
+        if (!file) return;
+        e.preventDefault();
+        e.stopPropagation();
+        handleDroppedFile(file); // 外部接続中は handleDroppedFile 側で無視される
       });
 
-      const dropOverlayWidget = node.addDOMWidget("particle_drop_overlay", "particle_drop_overlay", dropOverlay, {
-        serialize: false,
-        getValue() { return null; },
-        setValue() {},
-      });
-      // レイアウトに影響を与えず（高さ0）、要素自身は position:absolute でノード全体を覆う
-      dropOverlayWidget.computeSize = function () { return [node.size[0] || 560, 0]; };
+      // ---- UI の再描画予約 ----
+      let uiDrawId = null;
+      function requestDraw() {
+        if (uiDrawId !== null) return;
+        uiDrawId = requestAnimationFrame(() => {
+          uiDrawId = null;
+          // WebGL の描画バッファは画面更新後に消えることがあるため、転写の直前に描き直す
+          if (!animating && pixiApp) pixiApp.render();
+          drawUI();
+        });
+      }
+      const stageResizeObserver = new ResizeObserver(requestDraw);
+      stageResizeObserver.observe(stage);
 
       // ---- 複数発生点 ----
       let emitters = (node.properties?.emitters)
@@ -544,41 +547,30 @@ app.registerExtension({
         node.widgets?.forEach(w => {
           if (w.name === "particle_color") w.value = value;
         });
-        node.setDirtyCanvas(true,false);
+        requestDraw();
       }
 
       // ---- レイアウト ----
-      const PREVIEW_X=15, PREVIEW_MARGIN=8;
+      // 座標はすべてステージ（uiCanvas）左上を原点とする CSS px
+      const PREVIEW_X=8, PREVIEW_MARGIN=8;
       const GRAD_TRACK_H=22, GRAD_HANDLE_H=20, GRAD_TOTAL_H=GRAD_TRACK_H+GRAD_HANDLE_H+4;
       const SLIDER_UI_H=26, EM_CTL_H=22, LABEL_H=18;
 
-      function getWidgetsBottom() {
-        if (!node.widgets||node.widgets.length===0) return 50;
-        let maxY=50;
-        for (const w of node.widgets) {
-          if (w.last_y!=null) {
-            const h=w.computeSize?w.computeSize(node.size[0])[1]:22;
-            maxY=Math.max(maxY,w.last_y+h);
-          }
-        }
-        return maxY;
-      }
-
-      const getGradBarY = () => getWidgetsBottom()+PREVIEW_MARGIN+LABEL_H;
+      const getGradBarY = () => LABEL_H+2;
       const getSizeBarY = () => getGradBarY()+GRAD_TOTAL_H+PREVIEW_MARGIN;
       const getEmCtlY   = () => getSizeBarY()+SLIDER_UI_H+PREVIEW_MARGIN;
       const getPreviewY = () => getEmCtlY()+EM_CTL_H+PREVIEW_MARGIN;
-      const getPreviewW = () => node.size[0]-PREVIEW_X*2;
-      // プレビュー領域はノード幅基準の正方形で固定（出力サイズを変えてもノード高さが変わらない）
-      const getPreviewH = () => getPreviewW();
+      const getPreviewW = () => Math.max(1, stage.clientWidth-PREVIEW_X*2);
+      // プレビュー領域はステージの残り全体（ノードの高さを変えると追従する）
+      const getPreviewH = () => Math.max(1, stage.clientHeight-getPreviewY()-PREVIEW_MARGIN);
       // 固定プレビュー領域の内側に、出力の縦横比でフィットさせた表示矩形（レターボックス）
       function getViewRect() {
         const pw=getPreviewW(), ph=getPreviewH(), py=getPreviewY();
         const wv = parseInt(node.widgets?.find(w => w.name === "width")?.value  ?? 512);
         const hv = parseInt(node.widgets?.find(w => w.name === "height")?.value ?? 512);
         const ar = wv/Math.max(1,hv);
-        const w  = ar>=1 ? pw : Math.round(ph*ar);
-        const h  = ar>=1 ? Math.round(pw/ar) : ph;
+        const w  = Math.min(pw, ph*ar);
+        const h  = w/ar;
         return {x:PREVIEW_X+(pw-w)/2, y:py+(ph-h)/2, w, h};
       }
 
@@ -699,7 +691,7 @@ app.registerExtension({
 
         for (const ps of particleSystems) ps.update(dt);
         pixiApp.render();
-        node.setDirtyCanvas(true,false);
+        drawUI();
       }
 
       // ================================================================
@@ -721,7 +713,7 @@ app.registerExtension({
         selectedStopIdx=colorStops.length-1;
         syncColorWidget(); saveColorStops();
         if (animating) rebuildParticles();
-        node.setDirtyCanvas(true,false);
+        requestDraw();
       }
 
       function removeStop() {
@@ -730,7 +722,7 @@ app.registerExtension({
         selectedStopIdx=Math.max(0,Math.min(selectedStopIdx,colorStops.length-1));
         syncColorWidget(); saveColorStops();
         if (animating) rebuildParticles();
-        node.setDirtyCanvas(true,false);
+        requestDraw();
       }
 
       function selectStop(idx) {
@@ -774,9 +766,15 @@ app.registerExtension({
       // ================================================================
       let dragMode=null;
 
-      node.onMouseDown=function(e,localPos) {
-        if (e.button!==0) return false;
-        const mx=localPos[0],my=localPos[1];
+      // 表示倍率（ノードのズーム）を打ち消してステージ座標に変換する
+      function eventToStage(e) {
+        const r=uiCanvas.getBoundingClientRect();
+        const k=r.width>0?uiCanvas.offsetWidth/r.width:1;
+        return [(e.clientX-r.left)*k,(e.clientY-r.top)*k];
+      }
+
+      // 操作対象に当たったら true（当たらなければノード本体の操作に任せる）
+      function handlePointerDown(mx,my) {
         const pw=getPreviewW(),ph=getPreviewH(),py=getPreviewY();
         const gradY=getGradBarY();
 
@@ -803,7 +801,7 @@ app.registerExtension({
           dragMode="size_slider";
           currentSize=1+Math.max(0,Math.min(1,(mx-sbr.x)/sbr.w))*19;
           if (animating) rebuildParticles();
-          node.setDirtyCanvas(true,false);
+          requestDraw();
           return true;
         }
 
@@ -818,7 +816,7 @@ app.registerExtension({
           }
           saveEmitters();
           if (animating) rebuildParticles();
-          node.setDirtyCanvas(true,false);
+          requestDraw();
           return true;
         }
 
@@ -827,7 +825,7 @@ app.registerExtension({
           selectedEmitterIdx=0;
           saveEmitters();
           if (animating) rebuildParticles();
-          node.setDirtyCanvas(true,false);
+          requestDraw();
           return true;
         }
 
@@ -844,7 +842,7 @@ app.registerExtension({
         if (emHit>=0) {
           selectedEmitterIdx=emHit;
           dragMode="emitter_origin";
-          node.setDirtyCanvas(true,false);
+          requestDraw();
           return true;
         }
 
@@ -858,15 +856,13 @@ app.registerExtension({
           saveEmitters();
           if (animating) rebuildParticles();
           dragMode="emitter_origin";
-          node.setDirtyCanvas(true,false);
+          requestDraw();
           return true;
         }
         return false;
-      };
+      }
 
-      node.onMouseMove=function(e,localPos) {
-        if (dragMode===null) return false;
-        const mx=localPos[0],my=localPos[1];
+      function handlePointerMove(mx,my) {
 
         if (dragMode==="stop_move") {
           colorStops[selectedStopIdx].pos=Math.max(0,Math.min(1,(mx-PREVIEW_X)/getPreviewW()));
@@ -890,22 +886,82 @@ app.registerExtension({
           if (animating) rebuildParticles();
         }
 
-        node.setDirtyCanvas(true,false);
-        return true;
-      };
+        requestDraw();
+      }
 
-      node.onMouseUp=function(){dragMode=null;return false;};
+      function endDrag() {
+        if (dragMode===null) return;
+        // ドラッグで変えた値を保存し、ワークフローの保存・再読み込みで失われないようにする
+        if (dragMode==="stop_move") saveColorStops();
+        else if (dragMode==="size_slider") saveParticleSettings();
+        else saveEmitters();
+        dragMode=null;
+      }
+
+      uiCanvas.addEventListener("pointerdown", e => {
+        if (e.button!==0) return;
+        const [mx,my]=eventToStage(e);
+        if (!handlePointerDown(mx,my)) return;
+        e.preventDefault();
+        e.stopPropagation(); // ノード本体のドラッグを始めさせない
+        if (dragMode!==null) uiCanvas.setPointerCapture(e.pointerId);
+        requestDraw();
+      });
+      uiCanvas.addEventListener("pointermove", e => {
+        if (dragMode===null) return;
+        e.stopPropagation();
+        const [mx,my]=eventToStage(e);
+        handlePointerMove(mx,my);
+      });
+      uiCanvas.addEventListener("pointerup", endDrag);
+      uiCanvas.addEventListener("pointercancel", endDrag);
+      uiCanvas.addEventListener("lostpointercapture", endDrag);
+
+      // クラシック表示では DOM ウィジェット上のイベントがグラフの canvas に届かないため、
+      // ホイールズーム・中ボタンのパン・右クリックメニューを本体へ渡す
+      // （Nodes 2.0 では本体側が処理するので何もしない）
+      const isClassic = () => !window.LiteGraph?.vueNodesMode;
+      uiCanvas.addEventListener("wheel", e => {
+        if (!isClassic()) return;
+        e.preventDefault();
+        app.canvas.processMouseWheel(e);
+      }, { passive: false });
+      uiCanvas.addEventListener("pointerdown", e => {
+        if (isClassic()&&e.button!==0) { e.preventDefault(); app.canvas.processMouseDown(e); }
+      });
+      uiCanvas.addEventListener("pointermove", e => {
+        if (isClassic()&&(e.buttons&4)) app.canvas.processMouseMove(e);
+      });
+      uiCanvas.addEventListener("pointerup", e => {
+        if (isClassic()&&e.button!==0) app.canvas.processMouseUp(e);
+      });
+      uiCanvas.addEventListener("contextmenu", e => {
+        if (isClassic()) e.preventDefault();
+      });
+
+      // ズーム倍率が変わっていれば、触れた時点でその解像度に描き直す
+      uiCanvas.addEventListener("pointerenter", requestDraw);
 
       // ================================================================
-      // onDrawForeground
+      // UI 描画（uiCanvas）
       // ================================================================
-      node.onDrawForeground=function(ctx) {
+      function drawUI() {
+        const cssW=stage.clientWidth, cssH=stage.clientHeight;
+        if (cssW<=0||cssH<=0) return; // 折りたたみ中・画面外など
+        // 画面上の実寸に合わせた解像度で描く（ズームインしてもぼけない。上限3倍）
+        const zoom=uiCanvas.getBoundingClientRect().width/cssW||1;
+        const ratio=Math.min(3,(window.devicePixelRatio||1)*Math.max(1,zoom));
+        const bw=Math.round(cssW*ratio), bh=Math.round(cssH*ratio);
+        if (uiCanvas.width!==bw)  uiCanvas.width=bw;
+        if (uiCanvas.height!==bh) uiCanvas.height=bh;
+        const ctx=uiCanvas.getContext("2d");
+        ctx.setTransform(bw/cssW,0,0,bh/cssH,0,0);
+        ctx.clearRect(0,0,cssW,cssH);
+        ctx.textAlign="left";
+
         const pw=getPreviewW(),ph=getPreviewH(),py=getPreviewY();
         const gradY=getGradBarY(), sbY=getSizeBarY(), emCtlY=getEmCtlY();
         const labelY=gradY-LABEL_H;
-
-        const requiredH=py+ph+16;
-        if (node.size[1]!==requiredH) node.size[1]=requiredH;
 
         const btnW=24,btnH=16;
         plusBtnRect ={x:PREVIEW_X+pw-btnW*2-4,y:labelY+1,w:btnW,h:btnH};
@@ -1020,15 +1076,7 @@ app.registerExtension({
         ctx.fillStyle="rgba(255,220,50,0.85)"; ctx.font="10px sans-serif"; ctx.textBaseline="bottom";
         ctx.fillText(`${t("strength")}: ${getStrength(getSelEm()).toFixed(1)}`,dir.x+9,dir.y);
 
-        // 画像ドロップ用オーバーレイをプレビュー矩形（PREVIEW_X, py, pw, ph）に正確に一致させる。
-        // dropOverlay の DOM widget コンテナは、そのウィジェット自身の last_y を原点として
-        // 配置されるため、プレビュー矩形の座標からその原点ぶんを差し引いて top を求める。
-        const overlayOriginY = dropOverlayWidget.last_y ?? getWidgetsBottom();
-        dropOverlay.style.left   = PREVIEW_X + "px";
-        dropOverlay.style.top    = (py - overlayOriginY) + "px";
-        dropOverlay.style.width  = pw + "px";
-        dropOverlay.style.height = ph + "px";
-      };
+      }
 
       // ================================================================
       // ボタン行 DOM ウィジェット (VRM Pose Editor 互換スタイル)
@@ -1036,7 +1084,7 @@ app.registerExtension({
       const btnContainer = document.createElement("div");
       btnContainer.style.cssText =
         "display:flex;flex-direction:column;align-items:stretch;" +
-        "background:#2c2c2c;padding:4px 6px;box-sizing:border-box;gap:4px;";
+        "background:#2c2c2c;padding:4px 6px;box-sizing:border-box;gap:4px;flex:0 0 auto;";
 
       // ---- 1行目: 再生・キャプチャ・背景色 ----
       const btnRow1 = document.createElement("div");
@@ -1069,7 +1117,7 @@ app.registerExtension({
         cancelAnimationFrame(animFrameId);
         for (const ps of particleSystems) ps.update(0);
         if (pixiApp) pixiApp.render();
-        node.setDirtyCanvas(true, false);
+        requestDraw();
       };
 
       // 再生中・停止中どちらでも、現在のフレームを独立してキャプチャできる
@@ -1134,7 +1182,7 @@ app.registerExtension({
       const btnRow2 = document.createElement("div");
       btnRow2.style.cssText = "display:flex;gap:4px;align-items:center;justify-content:space-between;flex-wrap:wrap;";
       const btnRow2Left  = document.createElement("div");
-      btnRow2Left.style.cssText  = "display:flex;gap:4px;align-items:center;";
+      btnRow2Left.style.cssText  = "display:flex;gap:4px;align-items:center;flex-wrap:wrap;";
       const btnRow2Right = document.createElement("div");
       btnRow2Right.style.cssText = "display:flex;gap:4px;align-items:center;";
 
@@ -1161,7 +1209,7 @@ app.registerExtension({
             filterStack = stack;
             applyFilter();
             if (!animating && pixiApp) pixiApp.render();
-            node.setDirtyCanvas(true, false);
+            requestDraw();
           },
           onLoadMultiPresets:   loadMultiPresetsFromServer,
           onSaveMultiPreset:    saveMultiPresetToServer,
@@ -1198,7 +1246,7 @@ app.registerExtension({
             const doRebuild = () => {
               if (animating) rebuildParticles();
               if (!animating && pixiApp) pixiApp.render();
-              node.setDirtyCanvas(true, false);
+              requestDraw();
             };
             const newUrls = customParticleTextures.map(t => t.url).join(",");
             if (newUrls !== prevUrls && pixiApp) {
@@ -1221,7 +1269,7 @@ app.registerExtension({
             }
             rebuildParticles(snap);
             if (!animating) pixiApp.render();
-            node.setDirtyCanvas(true, false);
+            requestDraw();
           },
         });
       };
@@ -1241,7 +1289,7 @@ app.registerExtension({
         saveFilterEnabled();
         applyFilter();
         if (!animating && pixiApp) pixiApp.render();
-        node.setDirtyCanvas(true, false);
+        requestDraw();
       };
       btnRow2Left.appendChild(filterToggleBtn);
 
@@ -1259,7 +1307,7 @@ app.registerExtension({
         if (pixiApp) await loadBackgroundSprite();
         applyFilter();
         if (!animating && pixiApp) pixiApp.render();
-        node.setDirtyCanvas(true, false);
+        requestDraw();
       };
       btnRow2Left.appendChild(filterOnBgBtn);
 
@@ -1302,7 +1350,7 @@ app.registerExtension({
         node.properties.blendMode = currentBlendMode;
         applyBlendMode();
         if (!animating && pixiApp) pixiApp.render();
-        node.setDirtyCanvas(true, false);
+        requestDraw();
       });
       btnRow2Left.appendChild(blendModeSelect);
 
@@ -1315,14 +1363,18 @@ app.registerExtension({
       btnContainer.appendChild(btnRow1);
       btnContainer.appendChild(btnRow2);
 
-      const domWidget = node.addDOMWidget("particle_btn_row", "particle_buttons", btnContainer, {
+      root.append(btnContainer, stage, dropFrame);
+
+      // ボタン列は幅によって折り返すので、最小の高さは実測値から求める。
+      // getHeight / getMaxHeight は付けない（ノードの高さに追従させるため）
+      const domWidget = node.addDOMWidget("particle_ui", "particle_ui", root, {
         serialize: false,
-        getValue() { return null; },
+        hideOnZoom: false,
+        getValue() { return undefined; },
         setValue() {},
+        getMinHeight: () => (btnContainer.offsetHeight || 72) + STAGE_MIN_H,
       });
-      domWidget.computeSize = function() {
-        return [node.size[0] || 560, 72];
-      };
+      domWidget.serialize = false; // widgets_values に入れない
 
       function hookWidgets() {
         node.widgets?.forEach(w=>{
@@ -1342,7 +1394,12 @@ app.registerExtension({
           }
           if (["particle_type","particle_count"].includes(w.name)) {
             const orig=w.callback;
-            w.callback=(...args)=>{orig?.(...args);if(animating)rebuildParticles();};
+            w.callback=function(...args){orig?.apply(this,args);if(animating)rebuildParticles();};
+          }
+          if (["width","height"].includes(w.name)) {
+            // 出力サイズの縦横比をプレビューの表示枠に反映する
+            const orig=w.callback;
+            w.callback=function(...args){orig?.apply(this,args);requestDraw();};
           }
         });
         syncColorWidget();
@@ -1387,6 +1444,11 @@ app.registerExtension({
           filterEnabled = node.properties.filterEnabled;
           filterToggleBtn.textContent = filterEnabled ? t("filterToggleOn") : t("filterToggleOff");
           filterToggleBtn.style.background = filterEnabled ? "#4a6a8a" : "#333344";
+        }
+        if (node.properties?.autoCaptureOnRun !== undefined) {
+          autoCaptureOnRun = node.properties.autoCaptureOnRun;
+          autoCaptureBtn.textContent = autoCaptureOnRun ? t("autoCaptureOn") : t("autoCaptureOff");
+          autoCaptureBtn.style.background = autoCaptureOnRun ? "#4a8a4a" : "#333344";
         }
         if (node.properties?.blendMode !== undefined) {
           currentBlendMode = node.properties.blendMode;
@@ -1452,6 +1514,7 @@ app.registerExtension({
             }
           }
         });
+        requestDraw();
       };
 
       // Python render() 完了後に background sprite をリロード
@@ -1464,7 +1527,7 @@ app.registerExtension({
           await loadBackgroundSprite();
           applyFilter();
           if (!animating) pixiApp.render();
-          node.setDirtyCanvas(true, false);
+          requestDraw();
         }
       };
 
@@ -1479,16 +1542,15 @@ app.registerExtension({
             bgSprite = null;
           }
           if (pixiApp && !animating) pixiApp.render();
-          node.setDirtyCanvas(true, false);
+          requestDraw();
         }
       };
 
       const origOnRemoved=node.onRemoved;
       node.onRemoved=function(){
         origOnRemoved?.apply(this,arguments);
-        window.removeEventListener("dragover", onWindowDragOver);
-        window.removeEventListener("drop", onWindowDrop);
-        clearTimeout(dropOverlayTimer);
+        stageResizeObserver.disconnect();
+        if (uiDrawId !== null) cancelAnimationFrame(uiDrawId);
         animating=false;
         cancelAnimationFrame(animFrameId);
         for (const ps of particleSystems) ps.dispose();

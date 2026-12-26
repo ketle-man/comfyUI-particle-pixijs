@@ -1511,3 +1511,26 @@ image入力が外部接続されている運用（Load Image等からパーテ�
 **修正**: `pyproject.toml` の `[tool.comfy]` に `web = "web"` を追加。ComfyUI（`nodes.py` の `config_parser.extract_node_configuration`）はこの指定があると、フォルダ名とは別に `[project].name`（常に小文字の `comfyui-particle-pixijs`）でも web フォルダを登録する。これで、どちらの方法で入れても `/extensions/comfyui-particle-pixijs/` が必ず存在する（git clone の場合は従来の `comfyUI-` の URL も併存）。comfyui-comic-creator 側も、小文字の URL を先に試して従来の URL にフォールバックするよう修正した（v1.68.1）。
 
 **How to apply**: 外部から本ノードの JS を参照する場合は `/extensions/comfyui-particle-pixijs/`（小文字）を使う。`[project].name` を変更すると外部連携の URL が変わるので注意。
+
+---
+
+## 2026-12-26 — Nodes 2.0（Vue ノード）対応（未リリース）
+
+**症状**: `Comfy.VueNodes.Enabled` が ON だと、プレビュー・カラーランプ・サイズバー・発生点の操作が表示も反応もしない。
+
+**原因**: Nodes 2.0 はノードを DOM（Vue）で描くため、`node.onDrawForeground` / `onMouseDown` / `onMouseMove` / `onMouseUp` が呼ばれない。プレビュー位置の計算も LiteGraph の `last_y` に依存していた。
+
+**修正**（`web/particle_widget.js`）:
+- ボタン列とプレビューを1つの DOM ウィジェット `particle_ui` に統合（旧 `particle_btn_row` と `particle_drop_overlay` は廃止）。描画コードはウィジェット内の `<canvas>`（`uiCanvas`）に移し、クラシック表示でも同じものを使う。
+- 再描画は `requestDraw()`（rAF で1回にまとめる）。停止中は転写の直前に `pixiApp.render()` する。サイズ変更は `ResizeObserver`、`width` / `height` の変更は `callback` で追従。
+- 操作は Pointer Events ＋ `setPointerCapture`。座標は `getBoundingClientRect` からズーム倍率を打ち消して求める。
+- 高さは `getMinHeight` だけ指定し、プレビューはノードの高さに追従する（従来は幅基準の正方形に固定）。
+- ドロップは DOM 要素で直接受ける。image 入力が接続中でもイベントは受けて無視する（本体に渡すと LoadImage が増えるため）。
+- クラシック表示では、ホイール・中ボタン・右クリックを `app.canvas` へ渡す。
+- `widget.serialize = false` にしたので、`widgets_values` は Python 側の6項目だけになる。
+
+**あわせて直した不具合**:
+- 発生点・矢印・サイズバーのドラッグ結果が `node.properties` に保存されず、再読み込みで戻ることがあった → ドラッグ終了時に保存。
+- 自動キャプチャ OFF がワークフローの再読み込みで ON に戻っていた → `onConfigure` で復元。
+
+**検証**（ComfyUI 0.50.0 / フロントエンド 1.62.3、Playwright で両表示）: 再生・停止、発生点の追加とドラッグ、カラーストップの追加・移動・色変更、サイズ（ズーム 0.6 倍を含む）、画像ドロップ、保存→再読み込み、ノードの拡大・縮小、ホイール・パン・右クリック、ノード削除。このテストではサーバーへの書き込みを差し替えたため、実際の動作は ComfyUI_5 へ反映・再起動したうえで手動で確認した。
